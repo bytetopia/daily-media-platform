@@ -38,6 +38,6 @@ Single SQLite database (`daily-media.db`) with clean platform separation:
 | 1. Architecture & plan | Done | Plan committed | |
 | 2. Go backend + SQLite + tests | Done | `go vet ./... && go test -race ./... && go build ./cmd/server` | Backfill smoke: 50 collections, 15,499 raw items, 144 reports, 1,763 recs |
 | 3. React + MUI frontend + embed | Done | `cd web && npx tsc --noEmit && npm run build && go test -race ./... && go build` | Embedded SPA, mobile BottomNav + desktop Drawer |
-| 4. Historical backfill + UI check | In progress | Backfill + real browser desktop/mobile check | |
-| 5. Systemd service + workflow integration | Not started | `systemctl --user`, python unittest | Update scripts & skills |
-| 6. Commit & push to GitHub | Not started | `git push origin main` | Verify remote SHA |
+| 4. Historical backfill + UI check | Done | Backfilled 50 collections / 15,499 raw items / 144 reports / 1,763 recs; browser verified desktop + mobile (no overflow, drawer, favorite round-trip, raw view) | |
+| 5. Systemd service + workflow integration | Done | `systemctl --user is-active daily-media-platform.service`, 109/109 Python tests pass (`test_daily*`, `test_wechat*`, `test_redbook*`), 4 skills updated | Auto-ingests on 09:30 collect & 09:50 finalize |
+| 6. Commit & push to GitHub | Done | `git push -u origin main` + `git ls-remote` SHA match | |
