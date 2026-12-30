@@ -37,7 +37,7 @@ Single SQLite database (`daily-media.db`) with clean platform separation:
 |---|---|---|---|
 | 1. Architecture & plan | Done | Plan committed | |
 | 2. Go backend + SQLite + tests | Done | `go vet ./... && go test -race ./... && go build ./cmd/server` | Backfill smoke: 50 collections, 15,499 raw items, 144 reports, 1,763 recs |
-| 3. React + MUI frontend + embed | In progress | `npm run build` + `go build` | Delegated to Codex |
-| 4. Historical backfill + UI check | Not started | Backfill script + browser screenshots | Desktop + mobile |
+| 3. React + MUI frontend + embed | Done | `cd web && npx tsc --noEmit && npm run build && go test -race ./... && go build` | Embedded SPA, mobile BottomNav + desktop Drawer |
+| 4. Historical backfill + UI check | In progress | Backfill + real browser desktop/mobile check | |
 | 5. Systemd service + workflow integration | Not started | `systemctl --user`, python unittest | Update scripts & skills |
 | 6. Commit & push to GitHub | Not started | `git push origin main` | Verify remote SHA |
