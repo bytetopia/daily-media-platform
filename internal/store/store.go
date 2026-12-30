@@ -167,6 +167,8 @@ CREATE TABLE IF NOT EXISTS reports (
     read_count INTEGER NOT NULL DEFAULT 0,
     access_blocked_json TEXT NOT NULL DEFAULT '[]',
     sources_json TEXT NOT NULL DEFAULT '[]',
+    is_reviewed INTEGER NOT NULL DEFAULT 0,
+    reviewed_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     UNIQUE(platform, report_date)
 );
@@ -206,6 +208,48 @@ CREATE INDEX IF NOT EXISTS idx_recommendations_favorited
 `
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("run migrations: %w", err)
+	}
+	if err := s.ensureReportsReviewColumns(ctx); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Store) ensureReportsReviewColumns(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(reports)`)
+	if err != nil {
+		return fmt.Errorf("inspect reports table info: %w", err)
+	}
+	defer rows.Close()
+
+	columns := make(map[string]struct{})
+	for rows.Next() {
+		var (
+			cid          int
+			name         string
+			colType      string
+			notNull      int
+			defaultValue sql.NullString
+			primaryKey   int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &defaultValue, &primaryKey); err != nil {
+			return fmt.Errorf("scan reports table info: %w", err)
+		}
+		columns[strings.ToLower(strings.TrimSpace(name))] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate reports table info: %w", err)
+	}
+
+	if _, exists := columns["is_reviewed"]; !exists {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE reports ADD COLUMN is_reviewed INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("add reports.is_reviewed column: %w", err)
+		}
+	}
+	if _, exists := columns["reviewed_at"]; !exists {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE reports ADD COLUMN reviewed_at TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add reports.reviewed_at column: %w", err)
+		}
 	}
 	return nil
 }
@@ -539,6 +583,17 @@ func (s *Store) UpsertReport(ctx context.Context, payload *ReportIngestPayload) 
 		}
 	}
 
+	var isReviewedInt int
+	var reviewedAt string
+	var createdAt string
+	if err := tx.QueryRowContext(ctx, `
+		SELECT is_reviewed, reviewed_at, created_at
+		FROM reports
+		WHERE platform = ? AND report_date = ?
+	`, normalized.Platform, normalized.ReportDate).Scan(&isReviewedInt, &reviewedAt, &createdAt); err != nil {
+		return nil, fmt.Errorf("read persisted report review state: %w", err)
+	}
+
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit report tx: %w", err)
 	}
@@ -558,7 +613,9 @@ func (s *Store) UpsertReport(ctx context.Context, payload *ReportIngestPayload) 
 		ReadCount:         normalized.ReadCount,
 		AccessBlocked:     parseJSONObjectSlice(normalized.AccessBlockedJSON),
 		Sources:           parseJSONObjectSlice(normalized.SourcesJSON),
-		CreatedAt:         now,
+		IsReviewed:        isReviewedInt != 0,
+		ReviewedAt:        reviewedAt,
+		CreatedAt:         createdAt,
 	}, nil
 }
 
@@ -585,11 +642,16 @@ func normalizeCandidateIDs(primary, fallback []FlexibleString) []string {
 
 func (s *Store) GetPlatforms(ctx context.Context) ([]PlatformSummary, error) {
 	reportStats := make(map[string]struct {
-		latestDate   string
-		totalReports int
+		latestDate      string
+		totalReports    int
+		unreviewedCount int
 	})
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT platform, COALESCE(MAX(report_date), ''), COUNT(*)
+		SELECT
+			platform,
+			COALESCE(MAX(report_date), ''),
+			COUNT(*),
+			COALESCE(SUM(CASE WHEN is_reviewed = 0 THEN 1 ELSE 0 END), 0)
 		FROM reports
 		GROUP BY platform
 	`)
@@ -599,14 +661,15 @@ func (s *Store) GetPlatforms(ctx context.Context) ([]PlatformSummary, error) {
 	defer rows.Close()
 	for rows.Next() {
 		var platform, latestDate string
-		var totalReports int
-		if err := rows.Scan(&platform, &latestDate, &totalReports); err != nil {
+		var totalReports, unreviewedCount int
+		if err := rows.Scan(&platform, &latestDate, &totalReports, &unreviewedCount); err != nil {
 			return nil, fmt.Errorf("scan report stats: %w", err)
 		}
 		reportStats[platform] = struct {
-			latestDate   string
-			totalReports int
-		}{latestDate: latestDate, totalReports: totalReports}
+			latestDate      string
+			totalReports    int
+			unreviewedCount int
+		}{latestDate: latestDate, totalReports: totalReports, unreviewedCount: unreviewedCount}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -652,6 +715,7 @@ func (s *Store) GetPlatforms(ctx context.Context) ([]PlatformSummary, error) {
 			TotalReports:         rStat.totalReports,
 			TotalRecommendations: recStat.totalRecs,
 			FavoriteCount:        recStat.favorites,
+			UnreviewedCount:      rStat.unreviewedCount,
 		})
 	}
 	return summaries, nil
@@ -671,11 +735,13 @@ func (s *Store) GetPlatformDates(ctx context.Context, platform string) ([]Report
 			r.run_id,
 			r.item_count,
 			r.scope_count,
-			COALESCE(SUM(CASE WHEN rec.is_favorited = 1 THEN 1 ELSE 0 END), 0) AS favorite_count
+			COALESCE(SUM(CASE WHEN rec.is_favorited = 1 THEN 1 ELSE 0 END), 0) AS favorite_count,
+			r.is_reviewed,
+			r.reviewed_at
 		FROM reports r
 		LEFT JOIN recommendations rec ON rec.report_id = r.report_id
 		WHERE r.platform = ?
-		GROUP BY r.report_id, r.report_date, r.review_date, r.run_id, r.item_count, r.scope_count
+		GROUP BY r.report_id, r.report_date, r.review_date, r.run_id, r.item_count, r.scope_count, r.is_reviewed, r.reviewed_at
 		ORDER BY r.report_date DESC
 	`, normalized)
 	if err != nil {
@@ -686,6 +752,7 @@ func (s *Store) GetPlatformDates(ctx context.Context, platform string) ([]Report
 	dates := make([]ReportDateSummary, 0)
 	for rows.Next() {
 		var item ReportDateSummary
+		var isReviewedInt int
 		if err := rows.Scan(
 			&item.ReportDate,
 			&item.ReviewDate,
@@ -694,9 +761,12 @@ func (s *Store) GetPlatformDates(ctx context.Context, platform string) ([]Report
 			&item.ItemCount,
 			&item.ScopeCount,
 			&item.FavoriteCount,
+			&isReviewedInt,
+			&item.ReviewedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan platform date: %w", err)
 		}
+		item.IsReviewed = isReviewedInt != 0
 		dates = append(dates, item)
 	}
 	if err := rows.Err(); err != nil {
@@ -713,12 +783,13 @@ func (s *Store) GetReport(ctx context.Context, platform, reportDate string) (*Re
 
 	var report Report
 	var accessBlockedJSON, sourcesJSON string
+	var isReviewedInt int
 	err := s.db.QueryRowContext(ctx, `
 		SELECT
 			report_id, platform, report_date, review_date, run_id,
 			collection_date, collection_batch_id, item_count,
 			scope_count, deferred_count, read_count,
-			access_blocked_json, sources_json, created_at
+			access_blocked_json, sources_json, is_reviewed, reviewed_at, created_at
 		FROM reports
 		WHERE platform = ? AND report_date = ?
 	`, normalized, strings.TrimSpace(reportDate)).Scan(
@@ -735,6 +806,8 @@ func (s *Store) GetReport(ctx context.Context, platform, reportDate string) (*Re
 		&report.ReadCount,
 		&accessBlockedJSON,
 		&sourcesJSON,
+		&isReviewedInt,
+		&report.ReviewedAt,
 		&report.CreatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -747,6 +820,7 @@ func (s *Store) GetReport(ctx context.Context, platform, reportDate string) (*Re
 	report.DisplayName = PlatformDisplayName(report.Platform)
 	report.AccessBlocked = parseJSONObjectSlice(accessBlockedJSON)
 	report.Sources = parseJSONObjectSlice(sourcesJSON)
+	report.IsReviewed = isReviewedInt != 0
 
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT
@@ -779,6 +853,47 @@ func (s *Store) GetReport(ctx context.Context, platform, reportDate string) (*Re
 		Recommendations: recs,
 		AccessBlocked:   report.AccessBlocked,
 		Sources:         report.Sources,
+	}, nil
+}
+
+func (s *Store) UpdateReportReview(ctx context.Context, platform, reportDate string, isReviewed bool) (*ReportReviewResult, error) {
+	normalized := NormalizePlatform(platform)
+	if !IsValidPlatform(normalized) {
+		return nil, fmt.Errorf("%w: invalid platform %q", ErrInvalidInput, platform)
+	}
+	trimmedDate := strings.TrimSpace(reportDate)
+	if trimmedDate == "" {
+		return nil, fmt.Errorf("%w: report_date is required", ErrInvalidInput)
+	}
+
+	reviewedAt := ""
+	reviewedInt := 0
+	if isReviewed {
+		reviewedInt = 1
+		reviewedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE reports
+		SET is_reviewed = ?, reviewed_at = ?
+		WHERE platform = ? AND report_date = ?
+	`, reviewedInt, reviewedAt, normalized, trimmedDate)
+	if err != nil {
+		return nil, fmt.Errorf("update report review state: %w", err)
+	}
+	rowsAffected, err := res.RowsAffected()
+	if err != nil {
+		return nil, fmt.Errorf("check updated report rows: %w", err)
+	}
+	if rowsAffected == 0 {
+		return nil, ErrNotFound
+	}
+
+	return &ReportReviewResult{
+		Platform:   normalized,
+		ReportDate: trimmedDate,
+		IsReviewed: isReviewed,
+		ReviewedAt: reviewedAt,
 	}, nil
 }
 

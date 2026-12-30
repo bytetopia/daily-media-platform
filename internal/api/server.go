@@ -61,6 +61,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/platforms", s.handleGetPlatforms)
 	s.mux.HandleFunc("GET /api/platforms/{platform}/dates", s.handleGetPlatformDates)
 	s.mux.HandleFunc("GET /api/platforms/{platform}/reports/{date}", s.handleGetReport)
+	s.mux.HandleFunc("PATCH /api/platforms/{platform}/reports/{date}/review", s.handlePatchReportReview)
 	s.mux.HandleFunc("GET /api/recommendations/{id}", s.handleGetRecommendation)
 	s.mux.HandleFunc("PATCH /api/recommendations/{id}/favorite", s.handlePatchRecommendationFavorite)
 	s.mux.HandleFunc("GET /api/favorites", s.handleGetFavorites)
@@ -248,6 +249,26 @@ func (s *Server) handleGetReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, detail)
+}
+
+func (s *Server) handlePatchReportReview(w http.ResponseWriter, r *http.Request) {
+	platform := store.NormalizePlatform(r.PathValue("platform"))
+	date := strings.TrimSpace(r.PathValue("date"))
+	var req store.ReportReviewUpdate
+	if err := decodeJSONBody(w, r, maxJSONBodyBytes, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.IsReviewed == nil {
+		writeError(w, http.StatusBadRequest, "is_reviewed is required")
+		return
+	}
+	result, err := s.store.UpdateReportReview(r.Context(), platform, date, *req.IsReviewed)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (s *Server) handleGetRecommendation(w http.ResponseWriter, r *http.Request) {

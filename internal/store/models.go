@@ -71,6 +71,7 @@ type PlatformSummary struct {
 	TotalReports         int    `json:"total_reports"`
 	TotalRecommendations int    `json:"total_recommendations"`
 	FavoriteCount        int    `json:"favorite_count"`
+	UnreviewedCount      int    `json:"unreviewed_count"`
 }
 
 type ReportDateSummary struct {
@@ -81,6 +82,8 @@ type ReportDateSummary struct {
 	ItemCount     int    `json:"item_count"`
 	FavoriteCount int    `json:"favorite_count"`
 	ScopeCount    int    `json:"scope_count"`
+	IsReviewed    bool   `json:"is_reviewed"`
+	ReviewedAt    string `json:"reviewed_at"`
 }
 
 type SourceRef struct {
@@ -126,7 +129,20 @@ type Report struct {
 	ReadCount         int              `json:"read_count"`
 	AccessBlocked     []map[string]any `json:"access_blocked"`
 	Sources           []map[string]any `json:"sources"`
+	IsReviewed        bool             `json:"is_reviewed"`
+	ReviewedAt        string           `json:"reviewed_at"`
 	CreatedAt         string           `json:"created_at"`
+}
+
+type ReportReviewUpdate struct {
+	IsReviewed *bool `json:"is_reviewed"`
+}
+
+type ReportReviewResult struct {
+	Platform   string `json:"platform"`
+	ReportDate string `json:"report_date"`
+	IsReviewed bool   `json:"is_reviewed"`
+	ReviewedAt string `json:"reviewed_at"`
 }
 
 type Recommendation struct {

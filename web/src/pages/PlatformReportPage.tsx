@@ -6,13 +6,10 @@ import {
   Box,
   Button,
   Chip,
-  FormControl,
   IconButton,
   InputAdornment,
   Link,
-  MenuItem,
   Paper,
-  Select,
   Skeleton,
   Stack,
   TextField,
@@ -22,22 +19,27 @@ import {
 } from '@mui/material';
 import BookmarkBorderRoundedIcon from '@mui/icons-material/BookmarkBorderRounded';
 import BookmarkRoundedIcon from '@mui/icons-material/BookmarkRounded';
+import CalendarMonthRoundedIcon from '@mui/icons-material/CalendarMonthRounded';
+import CheckCircleOutlineRoundedIcon from '@mui/icons-material/CheckCircleOutlineRounded';
+import CheckCircleRoundedIcon from '@mui/icons-material/CheckCircleRounded';
 import ChevronLeftRoundedIcon from '@mui/icons-material/ChevronLeftRounded';
 import ChevronRightRoundedIcon from '@mui/icons-material/ChevronRightRounded';
 import ClearRoundedIcon from '@mui/icons-material/ClearRounded';
 import ExpandMoreRoundedIcon from '@mui/icons-material/ExpandMoreRounded';
 import OpenInNewRoundedIcon from '@mui/icons-material/OpenInNewRounded';
 import SearchRoundedIcon from '@mui/icons-material/SearchRounded';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, type MouseEvent } from 'react';
 import { Navigate, useNavigate, useParams } from 'react-router-dom';
 import {
   ApiError,
   getPlatformDates,
   getReport,
   patchRecommendationFavorite,
+  updateReportReview,
 } from '../api/client';
 import { RecommendationCard } from '../components/RecommendationCard';
 import { RecommendationDetailDrawer } from '../components/RecommendationDetailDrawer';
+import { ReportCalendarPicker } from '../components/ReportCalendarPicker';
 import { usePlatforms } from '../context/PlatformContext';
 import { useSnackbar } from '../context/SnackbarContext';
 import type { Recommendation, ReportDateSummary, ReportDetail } from '../types/api';
@@ -52,7 +54,7 @@ export function PlatformReportPage() {
   const navigate = useNavigate();
   const theme = useTheme();
   const { showMessage } = useSnackbar();
-  const { adjustFavoriteCount } = usePlatforms();
+  const { adjustFavoriteCount, adjustUnreviewedCount } = usePlatforms();
 
   const [dates, setDates] = useState<ReportDateSummary[]>([]);
   const [reportDetail, setReportDetail] = useState<ReportDetail | null>(null);
@@ -63,6 +65,8 @@ export function PlatformReportPage() {
   const [onlyFavorited, setOnlyFavorited] = useState(false);
   const [keyword, setKeyword] = useState('');
   const [pendingIds, setPendingIds] = useState<Record<number, boolean>>({});
+  const [reviewPending, setReviewPending] = useState(false);
+  const [calendarAnchorEl, setCalendarAnchorEl] = useState<HTMLElement | null>(null);
   const [selectedRec, setSelectedRec] = useState<Recommendation | null>(null);
 
   const validPlatform = isValidPlatform(platform);
@@ -95,6 +99,17 @@ export function PlatformReportPage() {
       getReport(platform, date, signal)
         .then((detail) => {
           setReportDetail(detail);
+          setDates((prev) =>
+            prev.map((entry) =>
+              entry.report_date === detail.report.report_date
+                ? {
+                    ...entry,
+                    is_reviewed: detail.report.is_reviewed,
+                    reviewed_at: detail.report.reviewed_at,
+                  }
+                : entry,
+            ),
+          );
         })
         .catch((err) => {
           if (signal?.aborted) {
@@ -119,6 +134,7 @@ export function PlatformReportPage() {
   useEffect(() => {
     setOnlyFavorited(false);
     setKeyword('');
+    setCalendarAnchorEl(null);
     const controller = new AbortController();
     fetchReport(controller.signal);
     return () => controller.abort();
@@ -184,6 +200,116 @@ export function PlatformReportPage() {
       ),
     );
   }, []);
+
+  const currentDateEntry = useMemo(
+    () => dates.find((entry) => entry.report_date === date) ?? null,
+    [dates, date],
+  );
+
+  const hasCurrentReport = Boolean(reportDetail?.report || (!notFound && currentDateEntry));
+  const isCurrentReviewed = reportDetail?.report
+    ? reportDetail.report.is_reviewed
+    : (currentDateEntry?.is_reviewed ?? false);
+  const showHeaderUnreviewedDot = hasCurrentReport && !isCurrentReviewed;
+
+  const handleOpenCalendar = (event: MouseEvent<HTMLButtonElement>) => {
+    setCalendarAnchorEl(event.currentTarget);
+  };
+
+  const handleToggleReview = async () => {
+    if (!platform || !date || !reportDetail?.report || reviewPending) {
+      return;
+    }
+    const previousReviewed = reportDetail.report.is_reviewed;
+    const previousReviewedAt = reportDetail.report.reviewed_at;
+    const nextReviewed = !previousReviewed;
+    const unreviewedDelta = nextReviewed ? -1 : 1;
+
+    setReviewPending(true);
+    setReportDetail((prev) =>
+      prev
+        ? {
+            ...prev,
+            report: {
+              ...prev.report,
+              is_reviewed: nextReviewed,
+              reviewed_at: nextReviewed ? prev.report.reviewed_at : '',
+            },
+          }
+        : prev,
+    );
+    setDates((prev) =>
+      prev.map((entry) =>
+        entry.report_date === date
+          ? {
+              ...entry,
+              is_reviewed: nextReviewed,
+              reviewed_at: nextReviewed ? entry.reviewed_at : '',
+            }
+          : entry,
+      ),
+    );
+    adjustUnreviewedCount(platform, unreviewedDelta);
+
+    try {
+      const res = await updateReportReview(platform, date, nextReviewed);
+      setReportDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              report: {
+                ...prev.report,
+                is_reviewed: res.is_reviewed,
+                reviewed_at: res.reviewed_at,
+              },
+            }
+          : prev,
+      );
+      setDates((prev) =>
+        prev.map((entry) =>
+          entry.report_date === res.report_date
+            ? {
+                ...entry,
+                is_reviewed: res.is_reviewed,
+                reviewed_at: res.reviewed_at,
+              }
+            : entry,
+        ),
+      );
+      showMessage(
+        res.is_reviewed ? '已标记为已审阅' : '已标记为未审阅',
+        res.is_reviewed ? 'success' : 'info',
+      );
+    } catch (err) {
+      setReportDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              report: {
+                ...prev.report,
+                is_reviewed: previousReviewed,
+                reviewed_at: previousReviewedAt,
+              },
+            }
+          : prev,
+      );
+      setDates((prev) =>
+        prev.map((entry) =>
+          entry.report_date === date
+            ? {
+                ...entry,
+                is_reviewed: previousReviewed,
+                reviewed_at: previousReviewedAt,
+              }
+            : entry,
+        ),
+      );
+      adjustUnreviewedCount(platform, -unreviewedDelta);
+      showMessage(err instanceof Error ? err.message : '审阅状态更新失败', 'error');
+    } finally {
+      setReviewPending(false);
+    }
+  };
 
   const handleToggleFavorite = async (target: Recommendation) => {
     if (pendingIds[target.id]) {
@@ -277,8 +403,6 @@ export function PlatformReportPage() {
       : report.item_count + report.read_count
     : 0;
 
-  const dateSelectValue = dates.some((item) => item.report_date === date) ? date : '';
-
   return (
     <Stack spacing={2.25}>
       <Paper
@@ -294,90 +418,121 @@ export function PlatformReportPage() {
             direction="row"
             alignItems="center"
             justifyContent="space-between"
+            flexWrap="wrap"
+            useFlexGap
             spacing={1}
           >
-            <Tooltip title={prevDate ? `前一天 (${prevDate})` : '没有更早的日报'}>
-              <span>
-                <IconButton
-                  size="small"
-                  disabled={!prevDate}
-                  onClick={() => prevDate && navigate(`/p/${platform}/${prevDate}`)}
-                  aria-label="前一天"
-                  sx={{ border: `1px solid ${theme.palette.divider}` }}
-                >
-                  <ChevronLeftRoundedIcon fontSize="small" />
-                </IconButton>
-              </span>
-            </Tooltip>
+            <Stack direction="row" alignItems="center" spacing={0.75}>
+              <Tooltip title={prevDate ? `前一天 (${prevDate})` : '没有更早的日报'}>
+                <span>
+                  <IconButton
+                    size="small"
+                    disabled={!prevDate}
+                    onClick={() => prevDate && navigate(`/p/${platform}/${prevDate}`)}
+                    aria-label="前一天"
+                    sx={{ border: `1px solid ${theme.palette.divider}` }}
+                  >
+                    <ChevronLeftRoundedIcon fontSize="small" />
+                  </IconButton>
+                </span>
+              </Tooltip>
 
-            <FormControl size="small" sx={{ flexGrow: 1, maxWidth: 360 }}>
-              <Select
-                value={dateSelectValue}
-                displayEmpty
-                onChange={(event) => {
-                  const next = event.target.value;
-                  if (next) {
-                    navigate(`/p/${platform}/${next}`);
-                  }
-                }}
-                renderValue={(selected) => {
-                  const matched = dates.find((item) => item.report_date === selected);
-                  if (!matched) {
-                    return `${date}`;
-                  }
-                  return `${matched.report_date} · ${matched.item_count} 条${
-                    matched.favorite_count > 0 ? ` · ★ ${matched.favorite_count}` : ''
-                  }`;
+              <Button
+                variant="outlined"
+                color="inherit"
+                size="small"
+                onClick={handleOpenCalendar}
+                startIcon={<CalendarMonthRoundedIcon fontSize="small" />}
+                aria-label="打开日历选择日期"
+                aria-haspopup="dialog"
+                aria-expanded={Boolean(calendarAnchorEl)}
+                sx={{
+                  height: 36,
+                  px: 1.5,
+                  borderColor: 'divider',
+                  borderRadius: 2,
+                  fontVariantNumeric: 'tabular-nums',
+                  fontWeight: 600,
+                  color: 'text.primary',
+                  '&:hover': {
+                    borderColor: 'primary.main',
+                    bgcolor: 'action.hover',
+                  },
                 }}
               >
-                {dates.map((entry) => (
-                  <MenuItem key={entry.report_date} value={entry.report_date}>
-                    <Stack
-                      direction="row"
-                      justifyContent="space-between"
-                      alignItems="center"
-                      spacing={2}
-                      sx={{ width: '100%' }}
-                    >
-                      <Typography variant="body2" fontWeight={600}>
-                        {entry.report_date}
-                      </Typography>
-                      <Stack direction="row" spacing={0.75} alignItems="center">
-                        <Chip
-                          label={`${entry.item_count} 条`}
-                          size="small"
-                          sx={{ height: 20, fontSize: '0.72rem' }}
-                        />
-                        {entry.favorite_count > 0 && (
-                          <Chip
-                            label={`★ ${entry.favorite_count}`}
-                            size="small"
-                            color="secondary"
-                            variant="outlined"
-                            sx={{ height: 20, fontSize: '0.72rem' }}
-                          />
-                        )}
-                      </Stack>
-                    </Stack>
-                  </MenuItem>
-                ))}
-              </Select>
-            </FormControl>
+                <Stack direction="row" alignItems="center" spacing={0.75}>
+                  <span>{date}</span>
+                  {showHeaderUnreviewedDot && (
+                    <Box
+                      component="span"
+                      aria-label="当日未审阅"
+                      sx={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: '50%',
+                        bgcolor: 'error.main',
+                        display: 'inline-block',
+                        flexShrink: 0,
+                      }}
+                    />
+                  )}
+                </Stack>
+              </Button>
 
-            <Tooltip title={nextDate ? `后一天 (${nextDate})` : '已是最新日报'}>
-              <span>
-                <IconButton
-                  size="small"
-                  disabled={!nextDate}
-                  onClick={() => nextDate && navigate(`/p/${platform}/${nextDate}`)}
-                  aria-label="后一天"
-                  sx={{ border: `1px solid ${theme.palette.divider}` }}
-                >
-                  <ChevronRightRoundedIcon fontSize="small" />
-                </IconButton>
-              </span>
-            </Tooltip>
+              <Tooltip title={nextDate ? `后一天 (${nextDate})` : '已是最新日报'}>
+                <span>
+                  <IconButton
+                    size="small"
+                    disabled={!nextDate}
+                    onClick={() => nextDate && navigate(`/p/${platform}/${nextDate}`)}
+                    aria-label="后一天"
+                    sx={{ border: `1px solid ${theme.palette.divider}` }}
+                  >
+                    <ChevronRightRoundedIcon fontSize="small" />
+                  </IconButton>
+                </span>
+              </Tooltip>
+            </Stack>
+
+            {hasCurrentReport && (
+              <Tooltip title={isCurrentReviewed ? '点击标记为未审阅' : '点击标记当日已审阅'}>
+                <span>
+                  <Button
+                    size="small"
+                    variant={isCurrentReviewed ? 'contained' : 'outlined'}
+                    color={isCurrentReviewed ? 'success' : 'primary'}
+                    disableElevation
+                    disabled={loading || reviewPending || !report}
+                    onClick={() => void handleToggleReview()}
+                    startIcon={
+                      isCurrentReviewed ? (
+                        <CheckCircleRoundedIcon fontSize="small" />
+                      ) : (
+                        <CheckCircleOutlineRoundedIcon fontSize="small" />
+                      )
+                    }
+                    sx={{
+                      height: 36,
+                      px: 1.5,
+                      borderRadius: 2,
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {isCurrentReviewed ? '已审阅' : '标记已审阅'}
+                  </Button>
+                </span>
+              </Tooltip>
+            )}
           </Stack>
+
+          <ReportCalendarPicker
+            open={Boolean(calendarAnchorEl)}
+            anchorEl={calendarAnchorEl}
+            onClose={() => setCalendarAnchorEl(null)}
+            selectedDate={date}
+            dates={dates}
+            onSelectDate={(nextDateStr) => navigate(`/p/${platform}/${nextDateStr}`)}
+          />
 
           {report && (
             <Stack

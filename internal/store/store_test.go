@@ -2,13 +2,16 @@ package store_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/bytetopia/daily-media-platform/internal/store"
+	_ "modernc.org/sqlite"
 )
 
 func openTestStore(t *testing.T) *store.Store {
@@ -487,5 +490,202 @@ func TestReportUpsertPreservesFavoritesAndLinksRawItems(t *testing.T) {
 	}
 	if unfav.IsFavorited || unfav.FavoritedAt != "" || unfav.UserNote != note {
 		t.Fatalf("unexpected unfavorite state: %+v", unfav)
+	}
+}
+
+func TestReportsReviewSchemaMigrationIdempotent(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy-daily-media.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open legacy sqlite db: %v", err)
+	}
+
+	legacySchema := `
+CREATE TABLE reports (
+    report_id TEXT PRIMARY KEY,
+    platform TEXT NOT NULL,
+    report_date TEXT NOT NULL,
+    review_date TEXT NOT NULL DEFAULT '',
+    run_id TEXT NOT NULL DEFAULT '',
+    collection_date TEXT NOT NULL DEFAULT '',
+    collection_batch_id TEXT NOT NULL DEFAULT '',
+    item_count INTEGER NOT NULL DEFAULT 0,
+    scope_count INTEGER NOT NULL DEFAULT 0,
+    deferred_count INTEGER NOT NULL DEFAULT 0,
+    read_count INTEGER NOT NULL DEFAULT 0,
+    access_blocked_json TEXT NOT NULL DEFAULT '[]',
+    sources_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    UNIQUE(platform, report_date)
+);
+INSERT INTO reports (report_id, platform, report_date, item_count, created_at)
+VALUES ('redbook:2026-12-28', 'redbook', '2026-12-28', 1, '2026-12-28T01:00:00Z');
+`
+	if _, err := rawDB.Exec(legacySchema); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed legacy reports table: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open migrated store first time: %v", err)
+	}
+	ctx := context.Background()
+
+	detail, err := st.GetReport(ctx, "redbook", "2026-12-28")
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("get legacy migrated report: %v", err)
+	}
+	if detail.Report.IsReviewed || detail.Report.ReviewedAt != "" {
+		_ = st.Close()
+		t.Fatalf("expected migrated report defaults is_reviewed=false, reviewed_at='', got %+v", detail.Report)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close migrated store: %v", err)
+	}
+
+	// Re-open to verify migration is idempotent.
+	st2, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("re-open migrated store: %v", err)
+	}
+	defer st2.Close()
+
+	dates, err := st2.GetPlatformDates(ctx, "redbook")
+	if err != nil {
+		t.Fatalf("get platform dates after second open: %v", err)
+	}
+	if len(dates) != 1 || dates[0].IsReviewed || dates[0].ReviewedAt != "" {
+		t.Fatalf("unexpected dates after idempotent migration: %+v", dates)
+	}
+}
+
+func TestReportReviewToggleUnreviewedCountAndReingestPreservation(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	payload1 := &store.ReportIngestPayload{
+		ReportEnvelope: store.ReportEnvelope{
+			ReportID:   "redbook:2026-12-29:run1",
+			Platform:   "redbook",
+			ReportDate: "2026-12-29",
+			RunID:      "run1",
+			Mapping: json.RawMessage(`[
+				{"number": 1, "title": "Topic A", "summary": "Summary A", "url": "https://example.com/a"}
+			]`),
+		},
+	}
+	payload2 := &store.ReportIngestPayload{
+		ReportEnvelope: store.ReportEnvelope{
+			ReportID:   "redbook:2026-12-30:run1",
+			Platform:   "redbook",
+			ReportDate: "2026-12-30",
+			RunID:      "run1",
+			Mapping: json.RawMessage(`[
+				{"number": 1, "title": "Topic B", "summary": "Summary B", "url": "https://example.com/b"}
+			]`),
+		},
+	}
+
+	if _, err := st.UpsertReport(ctx, payload1); err != nil {
+		t.Fatalf("upsert report 1: %v", err)
+	}
+	if _, err := st.UpsertReport(ctx, payload2); err != nil {
+		t.Fatalf("upsert report 2: %v", err)
+	}
+
+	// Initially both redbook reports are unreviewed.
+	platforms, err := st.GetPlatforms(ctx)
+	if err != nil {
+		t.Fatalf("get platforms: %v", err)
+	}
+	if platforms[0].Platform != "redbook" || platforms[0].UnreviewedCount != 2 {
+		t.Fatalf("expected redbook unreviewed_count=2, got %+v", platforms[0])
+	}
+
+	// Non-existent report returns ErrNotFound.
+	if _, err := st.UpdateReportReview(ctx, "redbook", "2026-12-01", true); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for nonexistent report, got %v", err)
+	}
+
+	// Mark 2026-12-29 as reviewed.
+	reviewRes, err := st.UpdateReportReview(ctx, "redbook", "2026-12-29", true)
+	if err != nil {
+		t.Fatalf("mark report reviewed: %v", err)
+	}
+	if !reviewRes.IsReviewed || reviewRes.ReviewedAt == "" || reviewRes.Platform != "redbook" || reviewRes.ReportDate != "2026-12-29" {
+		t.Fatalf("unexpected review result: %+v", reviewRes)
+	}
+	if _, err := time.Parse(time.RFC3339, reviewRes.ReviewedAt); err != nil {
+		t.Fatalf("expected RFC3339 reviewed_at, got %q: %v", reviewRes.ReviewedAt, err)
+	}
+
+	// Verify unreviewed_count decremented to 1.
+	platforms, err = st.GetPlatforms(ctx)
+	if err != nil {
+		t.Fatalf("get platforms after review: %v", err)
+	}
+	if platforms[0].UnreviewedCount != 1 {
+		t.Fatalf("expected redbook unreviewed_count=1, got %+v", platforms[0])
+	}
+
+	// Verify GetPlatformDates and GetReport reflect review state.
+	dates, err := st.GetPlatformDates(ctx, "redbook")
+	if err != nil {
+		t.Fatalf("get platform dates: %v", err)
+	}
+	if len(dates) != 2 || dates[0].IsReviewed || !dates[1].IsReviewed || dates[1].ReviewedAt != reviewRes.ReviewedAt {
+		t.Fatalf("unexpected platform dates review flags: %+v", dates)
+	}
+
+	// CRITICAL: Re-ingest 2026-12-29 with both same report_id and new report_id -> must preserve is_reviewed and reviewed_at!
+	payload1.Mapping = json.RawMessage(`[
+		{"number": 1, "title": "Topic A Updated", "summary": "Summary A2", "url": "https://example.com/a"}
+	]`)
+	reingestedSameID, err := st.UpsertReport(ctx, payload1)
+	if err != nil {
+		t.Fatalf("re-ingest report same report_id: %v", err)
+	}
+	if !reingestedSameID.IsReviewed || reingestedSameID.ReviewedAt != reviewRes.ReviewedAt {
+		t.Fatalf("expected review state preserved on same-id re-ingest, got %+v", reingestedSameID)
+	}
+
+	payload1.ReportID = "redbook:2026-12-29:run2"
+	payload1.RunID = "run2"
+	reingestedNewID, err := st.UpsertReport(ctx, payload1)
+	if err != nil {
+		t.Fatalf("re-ingest report new report_id: %v", err)
+	}
+	if !reingestedNewID.IsReviewed || reingestedNewID.ReviewedAt != reviewRes.ReviewedAt {
+		t.Fatalf("expected review state preserved on new-id re-ingest, got %+v", reingestedNewID)
+	}
+
+	detailAfterReingest, err := st.GetReport(ctx, "redbook", "2026-12-29")
+	if err != nil {
+		t.Fatalf("get report after re-ingest: %v", err)
+	}
+	if !detailAfterReingest.Report.IsReviewed || detailAfterReingest.Report.ReviewedAt != reviewRes.ReviewedAt {
+		t.Fatalf("expected persisted review state after re-ingest, got %+v", detailAfterReingest.Report)
+	}
+
+	// Toggle back to unreviewed.
+	unreviewRes, err := st.UpdateReportReview(ctx, "redbook", "2026-12-29", false)
+	if err != nil {
+		t.Fatalf("mark report unreviewed: %v", err)
+	}
+	if unreviewRes.IsReviewed || unreviewRes.ReviewedAt != "" {
+		t.Fatalf("expected unreviewed state with empty reviewed_at, got %+v", unreviewRes)
+	}
+
+	platforms, err = st.GetPlatforms(ctx)
+	if err != nil {
+		t.Fatalf("get platforms after unreview: %v", err)
+	}
+	if platforms[0].UnreviewedCount != 2 {
+		t.Fatalf("expected redbook unreviewed_count=2 after unreview, got %+v", platforms[0])
 	}
 }

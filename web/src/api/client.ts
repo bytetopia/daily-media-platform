@@ -11,6 +11,7 @@ import type {
   RecommendationDetail,
   RecommendationFavoriteResponse,
   ReportDetail,
+  ReportReviewResponse,
 } from '../types/api';
 
 export class ApiError extends Error {
@@ -78,6 +79,20 @@ export function getReport(
   return requestJSON<ReportDetail>(
     `/api/platforms/${encodeURIComponent(platform)}/reports/${encodeURIComponent(date)}`,
     { signal },
+  );
+}
+
+export function updateReportReview(
+  platform: string,
+  date: string,
+  isReviewed: boolean,
+): Promise<ReportReviewResponse> {
+  return requestJSON<ReportReviewResponse>(
+    `/api/platforms/${encodeURIComponent(platform)}/reports/${encodeURIComponent(date)}/review`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ is_reviewed: isReviewed }),
+    },
   );
 }
 

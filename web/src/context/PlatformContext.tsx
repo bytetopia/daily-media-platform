@@ -16,6 +16,7 @@ interface PlatformContextValue {
   totalFavorites: number;
   refreshPlatforms: () => Promise<void>;
   adjustFavoriteCount: (platform: string, delta: number) => void;
+  adjustUnreviewedCount: (platform: string, delta: number) => void;
 }
 
 const PlatformContext = createContext<PlatformContextValue>({
@@ -25,6 +26,7 @@ const PlatformContext = createContext<PlatformContextValue>({
   totalFavorites: 0,
   refreshPlatforms: async () => {},
   adjustFavoriteCount: () => {},
+  adjustUnreviewedCount: () => {},
 });
 
 export function PlatformProvider({ children }: { children: ReactNode }) {
@@ -69,6 +71,16 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
     );
   }, []);
 
+  const adjustUnreviewedCount = useCallback((platform: string, delta: number) => {
+    setPlatforms((prev) =>
+      prev.map((item) =>
+        item.platform === platform
+          ? { ...item, unreviewed_count: Math.max(0, item.unreviewed_count + delta) }
+          : item,
+      ),
+    );
+  }, []);
+
   const totalFavorites = platforms.reduce((sum, item) => sum + item.favorite_count, 0);
 
   return (
@@ -80,6 +92,7 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
         totalFavorites,
         refreshPlatforms,
         adjustFavoriteCount,
+        adjustUnreviewedCount,
       }}
     >
       {children}

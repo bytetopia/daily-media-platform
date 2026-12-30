@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bytetopia/daily-media-platform/internal/api"
 	"github.com/bytetopia/daily-media-platform/internal/store"
@@ -281,6 +282,9 @@ func TestEndToEndIngestQueryFavoritesRawItemsAndSPA(t *testing.T) {
 	if platformsResp.Platforms[0].DisplayName != "小红书短图文" || platformsResp.Platforms[1].DisplayName != "一只技术宅公众号" || platformsResp.Platforms[2].DisplayName != "产品创新灵感" {
 		t.Fatalf("unexpected platform display names: %+v", platformsResp.Platforms)
 	}
+	if platformsResp.Platforms[0].UnreviewedCount != 1 || platformsResp.Platforms[1].UnreviewedCount != 1 || platformsResp.Platforms[2].UnreviewedCount != 0 {
+		t.Fatalf("unexpected initial unreviewed counts: %+v", platformsResp.Platforms)
+	}
 
 	// 4. GET /api/platforms/{platform}/dates & invalid platform
 	resp, _ = doJSON(t, http.MethodGet, ts.URL+"/api/platforms/invalid/dates", nil, nil)
@@ -300,6 +304,9 @@ func TestEndToEndIngestQueryFavoritesRawItemsAndSPA(t *testing.T) {
 	if len(datesResp.Dates) != 1 || datesResp.Dates[0].ReportDate != "2026-12-30" || datesResp.Dates[0].ItemCount != 2 {
 		t.Fatalf("unexpected wechat dates: %+v", datesResp.Dates)
 	}
+	if datesResp.Dates[0].IsReviewed || datesResp.Dates[0].ReviewedAt != "" {
+		t.Fatalf("expected wechat date initially unreviewed, got %+v", datesResp.Dates[0])
+	}
 
 	// 5. GET /api/platforms/{platform}/reports/{date}
 	resp, body = doJSON(t, http.MethodGet, ts.URL+"/api/platforms/wechat/reports/2026-12-30", nil, nil)
@@ -315,6 +322,9 @@ func TestEndToEndIngestQueryFavoritesRawItemsAndSPA(t *testing.T) {
 	}
 	if reportResp.Report.DeferredCount != 1 || reportResp.Report.ReadCount != 1 || reportResp.Report.ScopeCount != 3 {
 		t.Fatalf("unexpected decision counts: %+v", reportResp.Report)
+	}
+	if reportResp.Report.IsReviewed || reportResp.Report.ReviewedAt != "" {
+		t.Fatalf("expected wechat report initially unreviewed, got %+v", reportResp.Report)
 	}
 	rec1ID := reportResp.Recommendations[0].ID
 
@@ -372,6 +382,103 @@ func TestEndToEndIngestQueryFavoritesRawItemsAndSPA(t *testing.T) {
 	}
 	if favsResp.Total != 1 || len(favsResp.Items) != 1 || favsResp.Items[0].UserNote != "Write weekend article about Winc" {
 		t.Fatalf("expected favorite preserved after re-ingest, got %+v", favsResp)
+	}
+
+	// 7b. PATCH /api/platforms/{platform}/reports/{date}/review toggle on, preserve across re-ingest, toggle off, 404/400 checks
+	resp, _ = doJSON(t, http.MethodPatch, ts.URL+"/api/platforms/wechat/reports/2026-12-01/review", map[string]any{
+		"is_reviewed": true,
+	}, nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for nonexistent report review PATCH, got %d", resp.StatusCode)
+	}
+
+	resp, _ = doJSON(t, http.MethodPatch, ts.URL+"/api/platforms/wechat/reports/2026-12-30/review", map[string]any{}, nil)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when is_reviewed is missing, got %d", resp.StatusCode)
+	}
+
+	resp, body = doJSON(t, http.MethodPatch, ts.URL+"/api/platforms/wechat/reports/2026-12-30/review", map[string]any{
+		"is_reviewed": true,
+	}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH report review true failed (%d): %s", resp.StatusCode, body)
+	}
+	var reviewResp store.ReportReviewResult
+	if err := json.Unmarshal(body, &reviewResp); err != nil {
+		t.Fatalf("decode review response: %v", err)
+	}
+	if reviewResp.Platform != "wechat" || reviewResp.ReportDate != "2026-12-30" || !reviewResp.IsReviewed || reviewResp.ReviewedAt == "" {
+		t.Fatalf("unexpected review response: %+v", reviewResp)
+	}
+	if _, err := time.Parse(time.RFC3339, reviewResp.ReviewedAt); err != nil {
+		t.Fatalf("expected RFC3339 reviewed_at, got %q: %v", reviewResp.ReviewedAt, err)
+	}
+
+	// Check unreviewed_count dropped for wechat.
+	resp, body = doJSON(t, http.MethodGet, ts.URL+"/api/platforms", nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/platforms after review failed (%d): %s", resp.StatusCode, body)
+	}
+	if err := json.Unmarshal(body, &platformsResp); err != nil {
+		t.Fatalf("decode platforms after review: %v", err)
+	}
+	if platformsResp.Platforms[0].UnreviewedCount != 1 || platformsResp.Platforms[1].UnreviewedCount != 0 {
+		t.Fatalf("expected redbook=1 and wechat=0 unreviewed_count, got %+v", platformsResp.Platforms)
+	}
+
+	// Re-ingest wechat report -> is_reviewed and reviewed_at MUST survive!
+	wechatReport["report_id"] = "wechat:2026-12-30:run-w2"
+	wechatReport["run_id"] = "run-w2"
+	resp, body = doJSON(t, http.MethodPost, ts.URL+"/api/ingest/report", wechatReport, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("re-ingest wechat report after review failed (%d): %s", resp.StatusCode, body)
+	}
+
+	resp, body = doJSON(t, http.MethodGet, ts.URL+"/api/platforms/wechat/reports/2026-12-30", nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET wechat report after re-ingest failed (%d): %s", resp.StatusCode, body)
+	}
+	if err := json.Unmarshal(body, &reportResp); err != nil {
+		t.Fatalf("decode wechat report after re-ingest: %v", err)
+	}
+	if !reportResp.Report.IsReviewed || reportResp.Report.ReviewedAt != reviewResp.ReviewedAt {
+		t.Fatalf("expected review state preserved across re-ingest, got %+v", reportResp.Report)
+	}
+
+	resp, body = doJSON(t, http.MethodGet, ts.URL+"/api/platforms/wechat/dates", nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET wechat dates after re-ingest failed (%d): %s", resp.StatusCode, body)
+	}
+	if err := json.Unmarshal(body, &datesResp); err != nil {
+		t.Fatalf("decode wechat dates after re-ingest: %v", err)
+	}
+	if len(datesResp.Dates) != 1 || !datesResp.Dates[0].IsReviewed || datesResp.Dates[0].ReviewedAt != reviewResp.ReviewedAt {
+		t.Fatalf("expected dates review state preserved across re-ingest, got %+v", datesResp.Dates)
+	}
+
+	// Toggle review off.
+	resp, body = doJSON(t, http.MethodPatch, ts.URL+"/api/platforms/wechat/reports/2026-12-30/review", map[string]any{
+		"is_reviewed": false,
+	}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH report review false failed (%d): %s", resp.StatusCode, body)
+	}
+	if err := json.Unmarshal(body, &reviewResp); err != nil {
+		t.Fatalf("decode unreview response: %v", err)
+	}
+	if reviewResp.IsReviewed || reviewResp.ReviewedAt != "" {
+		t.Fatalf("expected unreview response cleared, got %+v", reviewResp)
+	}
+
+	resp, body = doJSON(t, http.MethodGet, ts.URL+"/api/platforms", nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/platforms after unreview failed (%d): %s", resp.StatusCode, body)
+	}
+	if err := json.Unmarshal(body, &platformsResp); err != nil {
+		t.Fatalf("decode platforms after unreview: %v", err)
+	}
+	if platformsResp.Platforms[1].UnreviewedCount != 1 {
+		t.Fatalf("expected wechat unreviewed_count=1 after unreview, got %+v", platformsResp.Platforms[1])
 	}
 
 	// 8. Collections endpoints: dates + filter + pagination

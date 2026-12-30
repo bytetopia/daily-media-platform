@@ -7,6 +7,7 @@ export interface PlatformSummary {
   total_reports: number;
   total_recommendations: number;
   favorite_count: number;
+  unreviewed_count: number;
 }
 
 export interface PlatformsResponse {
@@ -21,6 +22,8 @@ export interface ReportDateSummary {
   item_count: number;
   favorite_count: number;
   scope_count: number;
+  is_reviewed: boolean;
+  reviewed_at: string;
 }
 
 export interface PlatformDatesResponse {
@@ -54,7 +57,16 @@ export interface Report {
   read_count: number;
   access_blocked: AccessBlockedItem[];
   sources: SourceHealthRecord[];
+  is_reviewed: boolean;
+  reviewed_at: string;
   created_at: string;
+}
+
+export interface ReportReviewResponse {
+  platform: string;
+  report_date: string;
+  is_reviewed: boolean;
+  reviewed_at: string;
 }
 
 export interface Recommendation {
